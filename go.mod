@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/go-jose/go-jose/v4 v4.1.9
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	go.michaelspost.com/mcpkit v0.2.0
 	go.michaelspost.com/oidcrp v0.4.5
 	go.michaelspost.com/tintwire-go v0.5.1
