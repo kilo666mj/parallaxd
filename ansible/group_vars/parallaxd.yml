@@ -58,6 +58,15 @@ parallaxd_network_overlay: 10.77.0.0/24
 # default 1420 black-holed larger coordinator responses on an underlay path while
 # small requests and WireGuard handshakes still succeeded.
 parallaxd_network_mtu: 1280
+# Optional WireGuard preshared keys, one per overlay pair, mixed into each
+# handshake as a symmetric secret. Off unless the site sets both variables
+# below in its own (vaulted) inventory group_vars; they deliberately have no
+# defaults here because these group_vars would override the inventory's.
+#   parallaxd_network_preshared_keys_mode: staged | active
+#   parallaxd_network_preshared_keys:          # vault; `wg genpsk` per pair
+#     "coordinator:standby": "<base64>"
+# See docs/operations.md before enabling or rotating them.
+parallaxd_network_psk_dir: "{{ parallaxd_network_state_dir }}/preshared-keys"
 parallaxd_ha_primary_address: 10.77.0.1
 parallaxd_ha_standby_address: 10.77.0.2
 parallaxd_ha_primary_url: "http://{{ parallaxd_ha_primary_address }}:{{ parallaxd_coordinator_port }}"

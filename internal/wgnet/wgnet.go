@@ -144,7 +144,26 @@ type Peer struct {
 	Endpoint            string   `json:"endpoint,omitempty"`
 	AllowedIPs          []string `json:"allowed_ips,omitempty"`
 	PersistentKeepalive int      `json:"persistent_keepalive,omitempty"`
+	// PresharedKeyFile is topology-only: the absolute path of a private
+	// (0600) file holding this pair's WireGuard preshared key. Reconcile reads
+	// it and never copies the path into state.
+	PresharedKeyFile string `json:"preshared_key_file,omitempty"`
+	// PresharedKey is state-only: the active key for this pair, kept in the
+	// same private state file as the interface's private key. A topology that
+	// carries it inline is rejected because the topology file is world-readable.
+	PresharedKey string `json:"preshared_key,omitempty"`
 }
+
+// PresharedKeyMode controls whether a topology's per-peer preshared keys are
+// rendered. WireGuard has no optional-PSK mode, so keys are first staged
+// (validated on every node, not rendered) and then activated everywhere.
+type PresharedKeyMode string
+
+const (
+	PresharedKeysOff    PresharedKeyMode = ""
+	PresharedKeysStaged PresharedKeyMode = "staged"
+	PresharedKeysActive PresharedKeyMode = "active"
+)
 
 // Topology is the declarative, non-secret desired configuration consumed by
 // automation. Reconcile combines it with the locally retained private key.
@@ -159,7 +178,10 @@ type Topology struct {
 	ListenPort int    `json:"listen_port,omitempty"`
 	MTU        int    `json:"mtu,omitempty"`
 	Forward    bool   `json:"forward,omitempty"`
-	Peers      []Peer `json:"peers"`
+	// PresharedKeys is omitted when the overlay uses no preshared keys, so
+	// existing topologies, state and rendered configuration are unchanged.
+	PresharedKeys PresharedKeyMode `json:"preshared_keys,omitempty"`
+	Peers         []Peer           `json:"peers"`
 }
 
 // Reconcile preserves local key material while replacing topology-controlled
@@ -182,6 +204,9 @@ func Reconcile(current *State, desired Topology) (State, bool, error) {
 	next.Interface, next.Address, next.Overlay = desired.Interface, desired.Address, desired.Overlay
 	next.Endpoint, next.ListenPort, next.MTU, next.Forward = desired.Endpoint, desired.ListenPort, desired.MTU, desired.Forward
 	next.Peers = append([]Peer(nil), desired.Peers...)
+	if err := resolvePresharedKeys(desired.PresharedKeys, next.Peers); err != nil {
+		return State{}, false, err
+	}
 	sort.Slice(next.Peers, func(i, j int) bool { return next.Peers[i].Name < next.Peers[j].Name })
 	if err := next.Validate(); err != nil {
 		return State{}, false, err
@@ -189,6 +214,105 @@ func Reconcile(current *State, desired Topology) (State, bool, error) {
 	before, _ := json.Marshal(current)
 	after, _ := json.Marshal(next)
 	return next, string(before) != string(after), nil
+}
+
+// resolvePresharedKeys replaces each peer's preshared_key_file reference with
+// the key it names when the mode is active. Staged keys are read and validated
+// but not rendered, so a staged rollout cannot change any interface.
+func resolvePresharedKeys(mode PresharedKeyMode, peers []Peer) error {
+	switch mode {
+	case PresharedKeysOff, PresharedKeysStaged, PresharedKeysActive:
+	default:
+		return errors.New("preshared_keys must be omitted, \"staged\" or \"active\"")
+	}
+	for i := range peers {
+		p := &peers[i]
+		if p.PresharedKey != "" {
+			return fmt.Errorf("peer %q: preshared_key is not accepted in a topology; use preshared_key_file", p.Name)
+		}
+		if mode == PresharedKeysOff {
+			if p.PresharedKeyFile != "" {
+				return fmt.Errorf("peer %q: preshared_key_file requires preshared_keys to be \"staged\" or \"active\"", p.Name)
+			}
+			continue
+		}
+		if p.PresharedKeyFile == "" {
+			return fmt.Errorf("peer %q: preshared_keys %q requires a preshared_key_file for every peer", p.Name, mode)
+		}
+		key, err := ReadPresharedKeyFile(p.PresharedKeyFile)
+		if err != nil {
+			return fmt.Errorf("peer %q: %w", p.Name, err)
+		}
+		p.PresharedKeyFile = ""
+		if mode == PresharedKeysActive {
+			p.PresharedKey = key
+		}
+	}
+	return nil
+}
+
+// maxPresharedKeyFile bounds what is read from a key file; a valid key and its
+// newline need 45 bytes.
+const maxPresharedKeyFile = 256
+
+// ReadPresharedKeyFile reads a `wg genpsk` key from a private regular file.
+// Errors name the path but never include the file's contents.
+func ReadPresharedKeyFile(path string) (string, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return "", errors.New("preshared_key_file must be a clean absolute path")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("preshared key file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("preshared key file %s must be a regular file, not a link", path)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return "", fmt.Errorf("preshared key file %s permissions %o expose the key; want 0600", path, info.Mode().Perm())
+	}
+	if info.Size() > maxPresharedKeyFile {
+		return "", fmt.Errorf("preshared key file %s is too large for a WireGuard key", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("preshared key file: %w", err)
+	}
+	key := strings.TrimSpace(string(raw))
+	if err := validatePresharedKey(key); err != nil {
+		return "", fmt.Errorf("preshared key file %s: %w", path, err)
+	}
+	return key, nil
+}
+
+// PresharedKeyOnlyChange reports whether two rendered configurations differ
+// only in PresharedKey lines. Such a change can be applied to a running
+// interface with `wg syncconf`: it touches no address, route, MTU or peer set.
+func PresharedKeyOnlyChange(before, after string) bool {
+	return before != after && withoutPresharedKeys(before) == withoutPresharedKeys(after)
+}
+
+func withoutPresharedKeys(config string) string {
+	lines := strings.Split(config, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "PresharedKey = ") {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// Secrets returns the key material a rendered configuration contains, so
+// callers can scrub it from external tool output before reporting errors.
+func (s State) Secrets() []string {
+	secrets := []string{s.PrivateKey}
+	for _, p := range s.Peers {
+		if p.PresharedKey != "" {
+			secrets = append(secrets, p.PresharedKey)
+		}
+	}
+	return secrets
 }
 
 type InitHubOptions struct {
@@ -391,20 +515,24 @@ func (s State) Config() (string, error) {
 			if len(allowed) == 0 {
 				allowed = []string{hostPrefix(p.Address)}
 			}
-			writePeer(&b, p.Name, p.PublicKey, strings.Join(allowed, ", "), p.Endpoint, p.PersistentKeepalive)
+			writePeer(&b, p.Name, p.PublicKey, p.PresharedKey, strings.Join(allowed, ", "), p.Endpoint, p.PersistentKeepalive)
 		}
 	} else if s.Hub != nil {
-		writePeer(&b, s.Hub.Name, s.Hub.PublicKey, s.Overlay, s.Hub.Endpoint, 25)
+		writePeer(&b, s.Hub.Name, s.Hub.PublicKey, "", s.Overlay, s.Hub.Endpoint, 25)
 	} else {
 		for _, p := range s.Peers {
-			writePeer(&b, p.Name, p.PublicKey, strings.Join(p.AllowedIPs, ", "), p.Endpoint, p.PersistentKeepalive)
+			writePeer(&b, p.Name, p.PublicKey, p.PresharedKey, strings.Join(p.AllowedIPs, ", "), p.Endpoint, p.PersistentKeepalive)
 		}
 	}
 	return b.String(), nil
 }
 
-func writePeer(b *strings.Builder, name, key, allowed, endpoint string, keepalive int) {
-	fmt.Fprintf(b, "\n# %s\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", name, key, allowed)
+func writePeer(b *strings.Builder, name, key, presharedKey, allowed, endpoint string, keepalive int) {
+	fmt.Fprintf(b, "\n# %s\n[Peer]\nPublicKey = %s\n", name, key)
+	if presharedKey != "" {
+		fmt.Fprintf(b, "PresharedKey = %s\n", presharedKey)
+	}
+	fmt.Fprintf(b, "AllowedIPs = %s\n", allowed)
 	if endpoint != "" {
 		fmt.Fprintf(b, "Endpoint = %s\n", endpoint)
 	}
@@ -419,6 +547,14 @@ func validatePeer(p Peer, overlayText string) error {
 	}
 	if err := validateKey(p.PublicKey); err != nil {
 		return err
+	}
+	if p.PresharedKeyFile != "" {
+		return errors.New("preshared_key_file belongs in the topology, not state")
+	}
+	if p.PresharedKey != "" {
+		if err := validatePresharedKey(p.PresharedKey); err != nil {
+			return err
+		}
 	}
 	if p.Endpoint != "" {
 		if err := validateEndpoint(p.Endpoint, false); err != nil {
@@ -546,6 +682,15 @@ func validateKey(key string) error {
 	raw, err := base64.StdEncoding.DecodeString(key)
 	if err != nil || len(raw) != curve25519.ScalarSize {
 		return errors.New("must be a base64-encoded 32-byte WireGuard key")
+	}
+	return nil
+}
+
+// validatePresharedKey checks a `wg genpsk` key without echoing it.
+func validatePresharedKey(key string) error {
+	raw, err := base64.StdEncoding.DecodeString(key)
+	if err != nil || len(raw) != 32 {
+		return errors.New("preshared key must be a base64-encoded 32-byte WireGuard key")
 	}
 	return nil
 }

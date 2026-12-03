@@ -152,6 +152,131 @@ Automation should prove each layer independently. A green coordinator page is
 not evidence that its backup restores, and a running standby process is not
 evidence that it has a usable recovery point.
 
+## WireGuard preshared keys
+
+The `wg-parallaxd` overlay can mix a per-pair WireGuard preshared key into
+every handshake. It is off unless a site configures it.
+
+**What it protects.** The tunnel key exchange then depends on a 256-bit
+symmetric secret as well as Curve25519, so recorded overlay traffic stays
+confidential if Curve25519 is later broken (for example by a quantum
+computer), and a stolen WireGuard private key alone no longer lets an attacker
+complete a handshake with that host's peers.
+
+**What it does not change.** Ed25519 signatures on coordinator and prober
+messages are unchanged and are not post-quantum. A compromised host exposes
+its private key and its own pairs' preshared keys; whoever reads the vault
+reads every preshared key. Traffic outside the overlay (public probers talking
+to the coordinator directly) is not affected. Keys apply only to the
+Ansible-managed topology; the manual `hub-init`/`peer-init`/`authorize`
+enrollment does not use them.
+
+**Pairs.** One key per WireGuard pair: primary coordinator and standby, and
+each coordinator with each internal prober. Internal probers do not peer with
+each other. The default three-prober layout therefore needs seven keys.
+
+**Where keys live.** The site supplies them through vaulted variables in its
+inventory `group_vars` (not in this repository's `ansible/group_vars`, which
+would override the inventory):
+
+```yaml
+# Mode: unset (off), staged (installed and validated, not used) or active.
+parallaxd_network_preshared_keys_mode: staged
+# One `wg genpsk` value per pair, keyed by the two inventory names joined
+# with ":" in either order (but not both).
+parallaxd_network_preshared_keys:
+  "coordinator:standby": "REPLACE-WITH-wg-genpsk-OUTPUT"
+  "coordinator:internal-a": "REPLACE-WITH-wg-genpsk-OUTPUT"
+  "standby:internal-a": "REPLACE-WITH-wg-genpsk-OUTPUT"
+```
+
+Generate the values on an operator machine and paste them into
+`ansible-vault edit`:
+
+```sh
+for pair in coordinator:standby coordinator:internal-a standby:internal-a; do
+  printf '  "%s": "%s"\n' "$pair" "$(wg genpsk)"
+done
+```
+
+The playbook writes each key to
+`/var/lib/parallaxd/network/preshared-keys/<peer>.psk` (root, `0600`, in a
+`0700` directory). The world-readable topology names only those paths.
+`parallaxd-network reconcile` rejects a key file that is a link, is readable by
+group or others, or does not hold a 32-byte base64 key, without echoing the
+contents; active keys are kept in the private `state.json` next to the
+WireGuard private key. Neither the reconcile/install output nor any coordinator
+API, metric, export or MCP tool includes them.
+
+### Rollout
+
+WireGuard has no optional-key mode: both ends of a pair must agree, so the
+keys are switched on in one pass over the whole overlay.
+
+1. **Upgrade.** Deploy a release with preshared-key support while the
+   variables are unset. Nothing changes; an older `parallaxd-network` would
+   reject a topology that mentions preshared keys.
+2. **Stage.** Set the mode to `staged`, add the keys, and run
+   `ansible-playbook playbook.yml --tags network` over all overlay hosts. The
+   play first checks that every pair has exactly one well-formed key and stops
+   every host before writing anything if one is missing. Each host installs its
+   key files, `reconcile` validates them and reports
+   `"preshared_keys":"staged"` with `"changed":false`, and no interface
+   changes.
+3. **Activate.** Set the mode to `active` and run the same command once, again
+   over every overlay host, without `--limit` and with `forks` at least the
+   number of overlay hosts (the default is 5). Ansible runs each task on all
+   hosts together, so every host applies its keys within a few seconds. A
+   change that touches only preshared keys is applied live with
+   `wg syncconf`, without restarting the interface; a run that also changes
+   addresses, peers or MTU restarts it as before. The play then waits up to
+   five minutes for a fresh handshake with every peer.
+
+**While the two ends of a pair disagree** (one has applied its key and the
+other has not, has failed, or was left out by `--limit`), the pair's current
+session keeps carrying traffic until it next rekeys, between zero and about
+three minutes later. After that the handshake fails and the pair carries
+nothing until both ends agree. Other pairs are unaffected. A prober whose
+pairs with both coordinators fail goes silent; a failed coordinator pair stops
+replication to the standby. In a normal run the window lasts seconds and the
+current sessions bridge it; it lasts until the next successful run if a host
+fails part way.
+
+### Verification
+
+The activation run fails if any pair does not complete a new handshake. To
+check by hand on any overlay host:
+
+```sh
+wg show wg-parallaxd latest-handshakes      # every peer within the last ~3 minutes
+wg show wg-parallaxd preshared-keys | awk '{print $1, ($2 == "(none)" ? "none" : "set")}'
+```
+
+Do not run `wg show ... preshared-keys` without the filter: it prints the
+keys. On the coordinators, `parallaxd_prober_silent` should stay 0 for
+internal probers and `parallaxd_replication_lag_seconds` should stay within
+the replication interval.
+
+### Rollback, rotation and new nodes
+
+- **Roll back:** set the mode to `staged` and run the network play over all
+  overlay hosts. This is the same one-pass flip in reverse. Removing both
+  variables also deletes the key files. Turn keys off with the new binary
+  before downgrading below this release: older binaries refuse state that
+  contains preshared keys.
+- **Emergency, one host:** if a host cannot be reached by Ansible and its
+  peers cannot handshake with it, make its peers match it with
+  `wg set wg-parallaxd peer <public-key> preshared-key /dev/null` (removes the
+  key) on the reachable side, then repair the host and run the play.
+- **Rotate:** replace one or more values in the vault and run the network play
+  over all overlay hosts. WireGuard holds one key per peer, so rotation is the
+  same flip as activation and affects only the pairs whose value changed.
+- **Add an internal prober:** add the host to the inventory and its keys with
+  both coordinators to the vault in the same change, then run the network play
+  over all overlay hosts. The new pairs come up with their keys; existing
+  pairs are unchanged. After removing a host, delete its vault entries and its
+  stale `<host>.psk` files on the coordinators.
+
 ## Coordinator metrics
 
 `GET /metrics` serves the coordinator's own health in the Prometheus text

@@ -9,10 +9,16 @@
   "listen_port": {{ parallaxd_ha_wireguard_port }},
   "endpoint": {{ ((parallaxd_address + ':' + parallaxd_ha_wireguard_port|string) if inventory_hostname in parallaxd_coordinator_nodes else '') | to_json }},
   "forward": {{ (inventory_hostname == groups['parallaxd_coordinator'][0] and parallaxd_internal_prober_hosts | length > 0) | to_json }},
+{% if parallaxd_network_psk_mode | default('') | length > 0 %}
+  "preshared_keys": {{ parallaxd_network_psk_mode | to_json }},
+{% endif %}
   "peers": [
 {% if inventory_hostname in parallaxd_coordinator_nodes %}
     {
       "name": {{ parallaxd_ha_other_coordinator | to_json }},
+{% if parallaxd_network_psk_mode | default('') | length > 0 %}
+      "preshared_key_file": {{ (parallaxd_network_psk_path ~ '/' ~ parallaxd_ha_other_coordinator ~ '.psk') | to_json }},
+{% endif %}
       "address": {{ (parallaxd_ha_primary_address if inventory_hostname in parallaxd_standby_hosts else parallaxd_ha_standby_address) | to_json }},
       "public_key": {{ hostvars[parallaxd_ha_other_coordinator]['parallaxd_ha_wireguard_public_key'] | to_json }},
       "endpoint": {{ ((hostvars[parallaxd_standby_hosts[0]]['parallaxd_address'] + ':' + parallaxd_ha_wireguard_port|string) if inventory_hostname not in parallaxd_standby_hosts else '') | to_json }},
@@ -21,6 +27,9 @@
     }{% for host in parallaxd_internal_prober_hosts %},
     {
       "name": {{ host | to_json }},
+{% if parallaxd_network_psk_mode | default('') | length > 0 %}
+      "preshared_key_file": {{ (parallaxd_network_psk_path ~ '/' ~ host ~ '.psk') | to_json }},
+{% endif %}
       "address": {{ hostvars[host]['parallaxd_address'] | to_json }},
       "public_key": {{ hostvars[host]['parallaxd_ha_wireguard_public_key'] | to_json }},
       "allowed_ips": [{{ (hostvars[host]['parallaxd_address'] + '/32') | to_json }}]
@@ -28,6 +37,9 @@
 {% else %}
     {
       "name": {{ groups['parallaxd_coordinator'][0] | to_json }},
+{% if parallaxd_network_psk_mode | default('') | length > 0 %}
+      "preshared_key_file": {{ (parallaxd_network_psk_path ~ '/' ~ groups['parallaxd_coordinator'][0] ~ '.psk') | to_json }},
+{% endif %}
       "address": {{ parallaxd_ha_primary_address | to_json }},
       "public_key": {{ hostvars[groups['parallaxd_coordinator'][0]]['parallaxd_ha_wireguard_public_key'] | to_json }},
       "endpoint": {{ (hostvars[groups['parallaxd_coordinator'][0]]['parallaxd_address'] + ':' + parallaxd_ha_wireguard_port|string) | to_json }},
@@ -36,6 +48,9 @@
     },
     {
       "name": {{ parallaxd_standby_hosts[0] | to_json }},
+{% if parallaxd_network_psk_mode | default('') | length > 0 %}
+      "preshared_key_file": {{ (parallaxd_network_psk_path ~ '/' ~ parallaxd_standby_hosts[0] ~ '.psk') | to_json }},
+{% endif %}
       "address": {{ parallaxd_ha_standby_address | to_json }},
       "public_key": {{ hostvars[parallaxd_standby_hosts[0]]['parallaxd_ha_wireguard_public_key'] | to_json }},
       "endpoint": {{ (hostvars[parallaxd_standby_hosts[0]]['parallaxd_address'] + ':' + parallaxd_ha_wireguard_port|string) | to_json }},
