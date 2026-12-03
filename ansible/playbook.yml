@@ -467,6 +467,97 @@
              else parallaxd_standby_hosts[0] }}
       when: inventory_hostname in parallaxd_coordinator_nodes
 
+    # Optional per-pair WireGuard preshared keys (see docs/operations.md).
+    # With parallaxd_network_preshared_keys_mode unset nothing below writes a
+    # file and the topology is unchanged. The keys come from a vaulted
+    # parallaxd_network_preshared_keys dictionary keyed "<host>:<host>" and are
+    # written only as root-owned 0600 files; the world-readable topology names
+    # their paths, never their values.
+    - name: Resolve this host's overlay peers and preshared-key mode
+      ansible.builtin.set_fact:
+        parallaxd_network_psk_mode: "{{ parallaxd_network_preshared_keys_mode | default('') | string }}"
+        parallaxd_network_psk_peers: >-
+          {{ ([parallaxd_ha_other_coordinator] + parallaxd_internal_prober_hosts)
+             if inventory_hostname in parallaxd_coordinator_nodes
+             else [groups['parallaxd_coordinator'][0], parallaxd_standby_hosts[0]] }}
+
+    - name: Require a known preshared-key mode
+      ansible.builtin.assert:
+        that:
+          - parallaxd_network_psk_mode in ['', 'staged', 'active']
+        fail_msg: parallaxd_network_preshared_keys_mode must be unset, "staged" or "active".
+        quiet: true
+      any_errors_fatal: true
+
+    # Each pair's key may be listed as "a:b" or "b:a", but not both: both ends
+    # must read the same entry. Failing here stops every host before any
+    # topology changes. The assertion prints names, never key values.
+    - name: Require exactly one well-formed preshared key per overlay pair
+      ansible.builtin.assert:
+        that:
+          - (parallaxd_network_psk_forward in parallaxd_network_psk_all) != (parallaxd_network_psk_reverse in parallaxd_network_psk_all)
+          - >-
+            parallaxd_network_psk_all.get(parallaxd_network_psk_forward,
+            parallaxd_network_psk_all.get(parallaxd_network_psk_reverse, '')) | string
+            is match('^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$')
+        fail_msg: >-
+          Set exactly one of parallaxd_network_preshared_keys["{{ parallaxd_network_psk_forward }}"]
+          or ["{{ parallaxd_network_psk_reverse }}"] to a `wg genpsk` value.
+        quiet: true
+      vars:
+        parallaxd_network_psk_all: "{{ parallaxd_network_preshared_keys | default({}) }}"
+        parallaxd_network_psk_forward: "{{ inventory_hostname }}:{{ item }}"
+        parallaxd_network_psk_reverse: "{{ item }}:{{ inventory_hostname }}"
+      loop: "{{ parallaxd_network_psk_peers }}"
+      when: parallaxd_network_psk_mode | length > 0
+      any_errors_fatal: true
+
+    - name: Create a private scratch directory for check-mode preshared keys
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: parallaxd-network-psk-
+      register: parallaxd_network_psk_check_dir
+      changed_when: false
+      when:
+        - ansible_check_mode
+        - parallaxd_network_psk_mode | length > 0
+      check_mode: false
+
+    - name: Resolve where this run writes preshared keys
+      ansible.builtin.set_fact:
+        parallaxd_network_psk_path: >-
+          {{ parallaxd_network_psk_check_dir.path
+             if ansible_check_mode and parallaxd_network_psk_mode | length > 0
+             else parallaxd_network_psk_dir }}
+      when: parallaxd_network_psk_mode | length > 0
+
+    - name: Create the private preshared-key directory
+      ansible.builtin.file:
+        path: "{{ parallaxd_network_psk_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when:
+        - not ansible_check_mode
+        - parallaxd_network_psk_mode | length > 0
+
+    # Check mode writes into the private scratch directory instead, so the
+    # reconcile --check below validates the keys without touching real files.
+    - name: Install this host's preshared keys
+      ansible.builtin.copy:
+        content: "{{ parallaxd_network_preshared_keys.get(inventory_hostname ~ ':' ~ item, parallaxd_network_preshared_keys.get(item ~ ':' ~ inventory_hostname)) | string }}\n"
+        dest: "{{ parallaxd_network_psk_path }}/{{ item }}.psk"
+        owner: root
+        group: root
+        mode: "0600"
+      loop: "{{ parallaxd_network_psk_peers }}"
+      register: parallaxd_network_psk_files
+      changed_when: parallaxd_network_psk_files.changed and not ansible_check_mode
+      when: parallaxd_network_psk_mode | length > 0
+      check_mode: false
+      no_log: true
+
     - name: Write the non-secret desired WireGuard topology
       ansible.builtin.template:
         src: network-topology.json.j2
@@ -496,6 +587,17 @@
       check_mode: false
       changed_when: false
 
+    - name: Remove check-mode preshared keys
+      ansible.builtin.file:
+        path: "{{ parallaxd_network_psk_check_dir.path }}"
+        state: absent
+      when:
+        - ansible_check_mode
+        - parallaxd_network_psk_check_dir.path is defined
+      check_mode: false
+      changed_when: false
+      no_log: true
+
     - name: Validate, install, and activate reconciled WireGuard configuration
       ansible.builtin.command:
         cmd: >-
@@ -505,6 +607,13 @@
       changed_when: parallaxd_network_install.stdout is search('"changed":true')
       no_log: true
       when: not ansible_check_mode
+
+    # Only after the interface no longer references them.
+    - name: Remove preshared keys when the overlay does not use them
+      ansible.builtin.file:
+        path: "{{ parallaxd_network_psk_dir }}"
+        state: absent
+      when: parallaxd_network_psk_mode | length == 0
 
     - name: Remove legacy WireGuard key files after successful migration
       ansible.builtin.file:
@@ -631,6 +740,30 @@
       retries: 5
       delay: 3
       until: parallaxd_wireguard_ping.rc == 0
+
+    # A preshared-key change applied live leaves established sessions running
+    # until their next handshake (at most about three minutes), so the ping
+    # above can pass on an old session. Wait until every peer has completed a
+    # handshake after the change, which proves both ends hold the same key.
+    # The output lists public keys and timestamps only.
+    - name: Verify every peer handshakes with the changed preshared keys
+      ansible.builtin.shell:
+        cmd: >-
+          for target in {{ parallaxd_wireguard_ping_targets | map('quote') | join(' ') }}; do
+          ping -c 1 -W 2 "$target" >/dev/null 2>&1 || true; done;
+          wg show {{ parallaxd_ha_wireguard_interface | quote }} latest-handshakes
+      register: parallaxd_wireguard_handshakes
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: >-
+        parallaxd_wireguard_handshakes.rc == 0
+        and parallaxd_wireguard_handshakes.stdout_lines | length > 0
+        and (parallaxd_wireguard_handshakes.stdout_lines | map('split') | map('last') | map('int') | min)
+            > (parallaxd_network_install.stdout | from_json).applied_at
+      when:
+        - not ansible_check_mode
+        - parallaxd_network_install.stdout | default('') is search('"live":true')
 
 
 # The tunnel is deliberately configured before these agents start. Otherwise

@@ -15,6 +15,15 @@ parallaxd_webhook_url: ""
 # random characters, for example: openssl rand -hex 32
 parallaxd_replication_token_secret: ""
 
+# Optional WireGuard preshared keys for the overlay, one `wg genpsk` value per
+# pair. Vault these. Stage the keys before activating them; see the rollout
+# in docs/operations.md.
+# parallaxd_network_preshared_keys_mode: staged
+# parallaxd_network_preshared_keys:
+#   "coordinator:probe-b": "REPLACE-WITH-wg-genpsk-OUTPUT"
+#   "coordinator:internal-a": "REPLACE-WITH-wg-genpsk-OUTPUT"
+#   "probe-b:internal-a": "REPLACE-WITH-wg-genpsk-OUTPUT"
+
 # Optional additional CA certificates installed on probers. Keep certificate
 # files beside this playbook under files/ and reference their controller path.
 parallaxd_ca_files: {}

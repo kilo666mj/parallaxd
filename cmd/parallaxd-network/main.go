@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/kilo666mj/parallaxd/internal/wgnet"
 )
@@ -74,6 +76,7 @@ Commands:
   authorize  Add or update an enrollment request in hub state
   render     Write the node's private WireGuard configuration
   install    Validate, install, enable, and restart the WireGuard interface
+             (a change to preshared keys alone is applied live, without restart)
 
 Private state never leaves its node. Transfer only invitation.json from the
 hub and enrollment.json from a peer.`)
@@ -202,7 +205,14 @@ func reconcile(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
-	if _, err := fmt.Fprintf(stdout, "{\"changed\":%t,\"interface\":%q}\n", changed, next.Interface); err != nil {
+	// The preshared-key fields appear only when the topology uses them, so
+	// output for an overlay without preshared keys is unchanged. They report
+	// the mode and a count, never key material or file contents.
+	psk := ""
+	if topology.PresharedKeys != wgnet.PresharedKeysOff {
+		psk = fmt.Sprintf(",\"preshared_keys\":%q,\"preshared_key_peers\":%d", topology.PresharedKeys, len(topology.Peers))
+	}
+	if _, err := fmt.Fprintf(stdout, "{\"changed\":%t,\"interface\":%q%s}\n", changed, next.Interface, psk); err != nil {
 		return err
 	}
 	return nil
@@ -371,12 +381,33 @@ func install(args []string, stdout, stderr io.Writer) error {
 	if err := wgnet.WriteConfig(candidate, config); err != nil {
 		return err
 	}
-	if output, err := exec.Command("wg-quick", "strip", candidate).CombinedOutput(); err != nil {
-		return fmt.Errorf("WireGuard rejected configuration: %s: %w", strings.TrimSpace(string(output)), err)
+	// The stripped configuration contains the private and preshared keys:
+	// it is kept only in the private temporary directory, and tool errors
+	// report stderr with that key material scrubbed.
+	stripped, err := runTool(s.Secrets(), "wg-quick", "strip", candidate)
+	if err != nil {
+		return fmt.Errorf("WireGuard rejected configuration: %w", err)
 	}
 	destination := filepath.Join("/etc/wireguard", s.Interface+".conf")
 	existing, readErr := os.ReadFile(destination)
 	changed := readErr != nil || string(existing) != config
+	unit := "wg-quick@" + s.Interface + ".service"
+	// A change confined to preshared keys is applied to the running interface
+	// with wg syncconf, the equivalent of `wg set ... preshared-key`. Existing
+	// sessions keep working until their next handshake, and no route, address
+	// or peer changes, so the interface is not restarted.
+	live, appliedAt := false, int64(0)
+	if changed && readErr == nil && wgnet.PresharedKeyOnlyChange(string(existing), config) &&
+		exec.Command("systemctl", "is-active", "--quiet", unit).Run() == nil {
+		strippedPath := filepath.Join(tmpDir, s.Interface+".stripped.conf")
+		if err := wgnet.WriteConfig(strippedPath, string(stripped)); err != nil {
+			return err
+		}
+		if _, err := runTool(s.Secrets(), "wg", "syncconf", s.Interface, strippedPath); err != nil {
+			return fmt.Errorf("apply preshared keys to %s: %w", s.Interface, err)
+		}
+		live, appliedAt = true, time.Now().Unix()
+	}
 	if changed {
 		if err := wgnet.WriteConfig(destination, config); err != nil {
 			return err
@@ -395,9 +426,14 @@ func install(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("enable overlay forwarding: %s: %w", strings.TrimSpace(string(output)), err)
 		}
 	}
-	unit := "wg-quick@" + s.Interface + ".service"
 	if output, err := exec.Command("systemctl", "enable", unit).CombinedOutput(); err != nil {
 		return fmt.Errorf("enable %s: %s: %w", unit, strings.TrimSpace(string(output)), err)
+	}
+	if live {
+		if _, err := fmt.Fprintf(stdout, "{\"changed\":true,\"installed\":%q,\"unit\":%q,\"live\":true,\"applied_at\":%d}\n", destination, unit, appliedAt); err != nil {
+			return err
+		}
+		return nil
 	}
 	if changed {
 		if output, err := exec.Command("systemctl", "restart", unit).CombinedOutput(); err != nil {
@@ -413,6 +449,28 @@ func install(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	return nil
+}
+
+// runTool runs an external WireGuard tool and returns its standard output. On
+// failure the error carries its standard error with every secret replaced,
+// because wg echoes unparsable key values.
+func runTool(secrets []string, name string, args ...string) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(name, args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("%s: %w", redact(strings.TrimSpace(stderr.String()), secrets), err)
+	}
+	return stdout.Bytes(), nil
+}
+
+func redact(text string, secrets []string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	return text
 }
 
 func refuseExisting(dir string) error {
