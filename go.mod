@@ -7,12 +7,12 @@ toolchain go1.27.5
 require (
 	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	go.michaelspost.com/mcpkit v0.2.0
+	go.michaelspost.com/mcpkit v0.2.1
 	go.michaelspost.com/oidcrp v0.4.6
 	go.michaelspost.com/tintwire-go v0.5.1
 	golang.org/x/crypto v0.61.0
 	golang.org/x/net v0.65.0
-	google.golang.org/grpc v1.85.1
+	google.golang.org/grpc v1.86.0
 )
 
 require (
@@ -26,6 +26,6 @@ require (
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
