@@ -24,8 +24,8 @@ go.michaelspost.com/oidcrp v0.4.6 h1:85TIm//tBU6Xv1POl3SIBQak0MfsLI+TyEAHg6/gtwQ
 go.michaelspost.com/oidcrp v0.4.6/go.mod h1:ncluDwaqf66xfa3GEPw1xQqNQoPhvB+JatxZxN3mnIY=
 go.michaelspost.com/tintwire-go v0.5.1 h1:KI6nxl8gV9NHYaukx5Z2TEiziPZi3JmE3+CbffIZvq0=
 go.michaelspost.com/tintwire-go v0.5.1/go.mod h1:DCrfJsZgTWaKHbEgmQHi7UajqVc1C2836dZQMq4owOo=
-golang.org/x/crypto v0.61.0 h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=
-golang.org/x/crypto v0.61.0/go.mod h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=
+golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
+golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
 golang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=
 golang.org/x/net v0.65.0/go.mod h1:ZX1VKpGHFtZWlJzoohc4zR6CQMLvEsAdDFWxAOLWRwQ=
 golang.org/x/oauth2 v0.38.0 h1:uW7XQbcu1eoiQS7uMJvLOjPMl04bTbmY1VeRPxvbspI=
