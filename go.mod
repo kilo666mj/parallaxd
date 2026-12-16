@@ -10,7 +10,7 @@ require (
 	go.michaelspost.com/mcpkit v0.2.1
 	go.michaelspost.com/oidcrp v0.4.6
 	go.michaelspost.com/tintwire-go v0.5.1
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	google.golang.org/grpc v1.86.0
 )
